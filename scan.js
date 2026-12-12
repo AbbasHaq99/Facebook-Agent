@@ -13,7 +13,7 @@
 // Dashboard:      http://localhost:4321  (open in any browser on this computer while the scanner runs)
 // Watch it work:  node scan.js --show     (opens a visible browser window)
 
-const VERSION = '2026-11-29.2';
+const VERSION = '2026-12-12.1';
 const fs = require('fs');
 const path = require('path');
 
@@ -44,8 +44,10 @@ const CONFIG = {
   maxLotTotal: 1000,        // above this, flag "needs your OK"
 
   // Pace
-  minutesBetweenScans: 2,
+  minutesBetweenScans: 1,   // backs off by itself (x6) if Facebook starts asking for a sign-in
   secondsBetweenSearches: [6, 14],   // random wait between page loads
+  secondsBetweenListings: [2, 4],    // random wait between opening listings
+  scrollsAfterFirstScan: 1,          // results are newest first, so only the top needs loading
   daysSinceListed: 1,
 
   // Phone alerts: install the free "ntfy" app, subscribe to a topic name only you know,
@@ -715,11 +717,12 @@ async function closePopups(page) {
 }
 
 // Returns { cards } or { blocked: reason }
-async function scanPage(page, url) {
+// scrolls: how far down to load. Results are newest first, so after the first scan the top of the page is enough.
+async function scanPage(page, url, scrolls = 3) {
   const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
   await page.waitForSelector('a[href*="/marketplace/item/"]', { timeout: 12000 }).catch(() => {});
   await closePopups(page);
-  for (let i = 0; i < 3; i++) { await page.mouse.wheel(0, 2500); await sleep(rand(700, 1400)); }
+  for (let i = 0; i < scrolls; i++) { await page.mouse.wheel(0, 2500); await sleep(rand(700, 1400)); }
   const cards = await page.evaluate(extractCards);
   if (cards.length) return { cards };
   const u = page.url();
@@ -741,13 +744,53 @@ async function getDetails(page, url) {
   } catch { return ''; }
 }
 
+// Sends one lead out (Telegram, phone, or auto-opener) the moment it is ready.
+async function deliverLead(l, firstRun) {
+  appendCsv(l);
+  storeLead(l);
+  console.log('\n=== NEW LOT ===\n' + formatLead(l) + '\n');
+  if (firstRun) return;
+  if (l.strong && CONFIG.autoOpener && senderReady()) await messageSeller(l);
+  else if (tgReady()) await tgSendLead(l); else await notify(`Chair lot: ${l.title}`.slice(0, 120), formatLead(l), l.url);
+}
+
+// Reads one new listing and, if it passes, alerts right away. The photo check runs in the
+// background so the scanner can move on to the next listing while the AI looks at the photos.
+async function checkItem(page, item, firstRun, pending, counts) {
+  const ai = aiReady();
+  let verdict = judge(item, '', ai);
+  if (!verdict) return;                           // title alone rules it out
+  const details = await getDetails(page, item.url);
+  verdict = judge(item, details || ' ', ai);      // no description read: the title alone must name the chair type
+  if (!verdict) return;
+  if (!ai) { counts.leads++; return void (await deliverLead(verdict, firstRun)); }
+  const photos = await getPhotos(page);
+  const lead = verdict;
+  pending.push((async () => {
+    let v = null;
+    try {
+      v = await photoCheck(item, details, photos);
+      if (v) { log(`  photo check: ${v.match} (${v.style}) ${item.title.slice(0, 50)} - ${v.reason || ''}`); logPhoto(item, v); }
+    } catch (e) {
+      log('  photo check failed:', e.message);
+      lead.strong = false; lead.notes.push('photo check failed, look at the photos yourself');
+      if (!CONFIG.typeWords.some((w) => `${item.title} ${details}`.toLowerCase().includes(w))) return;
+      counts.leads++; return deliverLead(lead, firstRun);
+    }
+    const final = applyPhotoVerdict(lead, v);
+    if (final) { counts.leads++; await deliverLead(final, firstRun); }
+  })().catch((e) => log('  lead handling failed:', e.message)));
+}
+
 async function scanOnce(context, seen, firstRun) {
   const page = await context.newPage();
-  const fresh = new Map();
+  const pending = [];
+  const counts = { leads: 0, checked: 0 };
   let blocked = 0; let pages = 0;
   for (const city of CONFIG.cities) {
     for (const query of CONFIG.queries) {
-      const res = await scanPage(page, searchUrl(city, query)).catch((e) => ({ blocked: e.message }));
+      const res = await scanPage(page, searchUrl(city, query), firstRun ? 3 : CONFIG.scrollsAfterFirstScan)
+        .catch((e) => ({ blocked: e.message }));
       pages++;
       if (res.blocked) {
         blocked++;
@@ -758,48 +801,24 @@ async function scanOnce(context, seen, firstRun) {
         }
         if (blocked >= 4 && blocked === pages) { await page.close(); return { walled: true }; }
       } else {
-        for (const c of res.cards) if (!seen.has(c.id) && !fresh.has(c.id)) fresh.set(c.id, parseCard(c));
+        // Check this search's new listings now, instead of after every search has run.
+        const fresh = res.cards.filter((c) => !seen.has(c.id)).map(parseCard);
+        for (const item of fresh) {
+          seen.add(item.id);
+          counts.checked++;
+          await checkItem(page, item, firstRun, pending, counts);
+          await sleep(rand(...CONFIG.secondsBetweenListings) * 1000);
+        }
+        saveSeen(seen);
       }
       await sleep(rand(...CONFIG.secondsBetweenSearches) * 1000);
     }
   }
-
-  const leads = [];
-  for (const item of fresh.values()) {
-    seen.add(item.id);
-    const ai = aiReady();
-    let verdict = judge(item, '', ai);
-    if (!verdict) continue;                       // title alone rules it out
-    const details = await getDetails(page, item.url);
-    verdict = judge(item, details || ' ', ai);    // no description read: the title alone must name the chair type
-    if (verdict && ai) {
-      try {
-        const v = await photoCheck(item, details, await getPhotos(page));
-        if (v) { log(`  photo check: ${v.match} (${v.style}) ${item.title.slice(0, 50)} - ${v.reason || ''}`); logPhoto(item, v); }
-        verdict = applyPhotoVerdict(verdict, v);
-      } catch (e) {
-        log('  photo check failed:', e.message);
-        verdict.strong = false; verdict.notes.push('photo check failed, look at the photos yourself');
-        if (!CONFIG.typeWords.some((w) => `${item.title} ${details}`.toLowerCase().includes(w))) verdict = null;
-      }
-    }
-    await sleep(rand(3, 7) * 1000);
-    if (verdict) leads.push(verdict);
-  }
   await page.close();
   saveSeen(seen);
-
-  for (const l of leads) {
-    appendCsv(l);
-    storeLead(l);
-    console.log('\n=== NEW LOT ===\n' + formatLead(l) + '\n');
-    if (!firstRun) {
-      if (l.strong && CONFIG.autoOpener && senderReady()) await messageSeller(l);
-      else if (tgReady()) await tgSendLead(l); else await notify(`Chair lot: ${l.title}`.slice(0, 120), formatLead(l), l.url);
-    }
-  }
-  if (firstRun && leads.length) await notify('Chair scanner started', `${leads.length} existing lots saved to leads.csv. New ones will alert from now on.`);
-  return { leads: leads.length, checked: fresh.size, blocked };
+  await Promise.all(pending);
+  if (firstRun && counts.leads) await notify('Chair scanner started', `${counts.leads} existing lots saved to leads.csv. New ones will alert from now on.`);
+  return { leads: counts.leads, checked: counts.checked, blocked };
 }
 
 async function main() {
@@ -861,4 +880,4 @@ async function main() {
 }
 
 if (require.main === module) main();
-module.exports = { lessonsText, addLesson, sendOpener, applyPhotoVerdict, photoCheck, extractCards, parseCard, judge, findQuantity, formatLead, scanPage, searchUrl, CONFIG };
+module.exports = { scanOnce, lessonsText, addLesson, sendOpener, applyPhotoVerdict, photoCheck, extractCards, parseCard, judge, findQuantity, formatLead, scanPage, searchUrl, CONFIG };
